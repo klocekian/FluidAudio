@@ -1,5 +1,6 @@
 #if TTS
 import Foundation
+import NaturalLanguage
 
 /// English text frontend for the KokoroAne 7-stage chain.
 ///
@@ -23,7 +24,14 @@ import Foundation
 ///      (`land-use's` → `land` + lexicon `use's`) (issue #775)
 ///   9. `-'s` stem + clitic for other known stems (`today's` → `today` + /z/),
 ///      including letter-name initialisms (`FBI's`)
-///   10. BART G2P CoreML fallback for OOV words (injected by the caller)
+///   10. Misaki's `-s` / `-ed` / `-ing` rules on a known stem
+///       (`characters` → `character` + /z/, `deleted` → `delete` + /ᵻd/);
+///       the lexicon leaves regular inflections out because Misaki derives them
+///   11. BART G2P CoreML fallback for OOV words (injected by the caller)
+///
+/// Heteronyms (`record` the noun vs the verb) are read by their part of
+/// speech in the sentence, from Apple's NaturalLanguage tagger
+/// (``KokoroAneEnglishHeteronyms``), before step 3 (American only).
 ///
 /// Punctuation supported by the chain's `vocab.json` (`, . ! ? ; …` etc.)
 /// is preserved and attached to the preceding word — Kokoro treats those
@@ -91,9 +99,11 @@ struct KokoroAneEnglishPhonemizer: Sendable {
         let prepared = Self.normalizeApostrophes(trimmed)
 
         var parts: [String] = []
+        var tagger = PartOfSpeech(text: prepared)
 
         for token in Self.splitWords(prepared) {
             if token.isEmpty { continue }
+            let range = tagger.advance(to: token)
 
             // Punctuation token (single non-word char from the splitter).
             if token.count == 1, let ch = token.first, !ch.isLetter, !ch.isNumber {
@@ -109,7 +119,10 @@ struct KokoroAneEnglishPhonemizer: Sendable {
                 continue
             }
 
-            if let ipa = try await resolveWord(token, fallback: fallback) {
+            // A heteronym (or the stem of an inflected one) needs the word's
+            // part of speech; tag the sentence only then.
+            let tag = british ? nil : (needsTag(token) ? range.flatMap { tagger.tag(at: $0) } : nil)
+            if let ipa = try await resolveWord(token, tag: tag, fallback: fallback) {
                 parts.append(ipa)
             }
         }
@@ -131,6 +144,7 @@ struct KokoroAneEnglishPhonemizer: Sendable {
     ///   path instead of quietly re-shaping it.
     private func resolveWord(
         _ word: String,
+        tag: String? = nil,
         allowFallback: Bool = true,
         fallback: (String) async throws -> [String]?
     ) async throws -> String? {
@@ -163,7 +177,7 @@ struct KokoroAneEnglishPhonemizer: Sendable {
                     + "falling back to the bundled pronunciation")
         }
 
-        if let phonemes = lookupMisakiWord(word) {
+        if let phonemes = heteronym(word, tag: tag) ?? lookupMisakiWord(word) {
             return phonemes
         }
 
@@ -205,9 +219,13 @@ struct KokoroAneEnglishPhonemizer: Sendable {
         // `Lexicon.stem_s`. Glued entries that *do* exist won the lexicon
         // lookups above, so this only fires on genuine misses.
         if let possessive = try await resolvePossessive(
-            word, lowered: lowered, fallback: fallback)
+            word, lowered: lowered, tag: tag, fallback: fallback)
         {
             return possessive
+        }
+
+        if let inflected = resolveInflection(lowered, tag: tag) {
+            return inflected
         }
 
         guard allowFallback, !normalized.isEmpty else { return nil }
@@ -308,6 +326,7 @@ struct KokoroAneEnglishPhonemizer: Sendable {
     private func resolvePossessive(
         _ word: String,
         lowered: String,
+        tag: String? = nil,
         fallback: (String) async throws -> [String]?
     ) async throws -> String? {
         // `len(word) < 3` in Misaki: a bare `'s` (and anything shorter than
@@ -317,7 +336,7 @@ struct KokoroAneEnglishPhonemizer: Sendable {
         guard !stem.isEmpty, !stem.hasSuffix("'") else { return nil }
 
         guard
-            let stemIPA = try await resolveWord(stem, allowFallback: false, fallback: fallback),
+            let stemIPA = try await resolveWord(stem, tag: tag, allowFallback: false, fallback: fallback),
             !stemIPA.isEmpty
         else {
             return nil
@@ -342,6 +361,181 @@ struct KokoroAneEnglishPhonemizer: Sendable {
         if voicelessNonSibilants.contains(last) { return "s" }
         if sibilants.contains(last) { return british ? "ɪz" : "ᵻz" }
         return "z"
+    }
+
+    // MARK: - Heteronyms
+
+    /// The pronunciation of a heteronym for its part of speech (Misaki's
+    /// `Lexicon.lookup`: the tag, else its parent tag, else DEFAULT). `nil`
+    /// for other words, for British (the table is American), and for a
+    /// capitalized word the case-sensitive lexicon has (`Polish`).
+    private func heteronym(_ word: String, tag: String?) -> String? {
+        guard !british else { return nil }
+        let lowered = word.lowercased()
+        guard let forms = KokoroAneEnglishHeteronyms.american[lowered] else { return nil }
+        if word != lowered, caseSensitiveWordToPhonemes[word] != nil { return nil }
+        if let tag, let form = forms[tag] ?? forms[Self.parentTag(tag)] { return form }
+        return forms["DEFAULT"]
+    }
+
+    /// Misaki's `get_parent_tag`, for the tags ``PartOfSpeech`` gives.
+    static func parentTag(_ tag: String) -> String {
+        if tag.hasPrefix("VB") { return "VERB" }
+        if tag.hasPrefix("NN") { return "NOUN" }
+        if tag.hasPrefix("RB") { return "ADV" }
+        if tag.hasPrefix("JJ") { return "ADJ" }
+        return tag
+    }
+
+    /// The token, or the stem an ending rule would use, is a heteronym.
+    private func needsTag(_ token: String) -> Bool {
+        let lowered = token.lowercased()
+        let table = KokoroAneEnglishHeteronyms.american
+        if table[lowered] != nil { return true }
+        for suffix in ["s", "es", "d", "ed", "ing"] where lowered.hasSuffix(suffix) {
+            let stem = String(lowered.dropLast(suffix.count))
+            if table[stem] != nil || table[stem + "e"] != nil { return true }
+        }
+        return lowered.hasSuffix("ies") && table[String(lowered.dropLast(3)) + "y"] != nil
+    }
+
+    /// Part-of-speech tags from Apple's NaturalLanguage tagger, as Misaki's
+    /// parent tags (NOUN, VERB, ADJ, ADV, DT). The tagger runs only when a
+    /// sentence has a heteronym in it.
+    struct PartOfSpeech {
+        let text: String
+        private var cursor: String.Index
+        private var tagger: NLTagger?
+
+        init(text: String) {
+            self.text = text
+            self.cursor = text.startIndex
+        }
+
+        /// Where `token` (the next token of `splitWords`) is in the text.
+        mutating func advance(to token: String) -> String.Index? {
+            guard let found = text.range(of: token, range: cursor..<text.endIndex) else { return nil }
+            cursor = found.upperBound
+            return found.lowerBound
+        }
+
+        mutating func tag(at index: String.Index) -> String? {
+            if tagger == nil {
+                let tagger = NLTagger(tagSchemes: [.lexicalClass])
+                tagger.string = text
+                self.tagger = tagger
+            }
+            let (found, word) = tagger!.tag(at: index, unit: .word, scheme: .lexicalClass)
+            var tag = found
+            // The tagger misses a command at the start of a sentence ("Use
+            // it well" → noun, "Close the door" → adverb). A first word
+            // followed straight by an object or a determiner is a verb.
+            if tag != .verb, tagger!.tokenRange(at: index, unit: .sentence).lowerBound == word.lowerBound,
+                let next = text[word.upperBound...].firstIndex(where: { $0.isLetter }),
+                text[word.upperBound..<next].allSatisfy({ $0 == " " }),
+                [.determiner, .pronoun].contains(tagger!.tag(at: next, unit: .word, scheme: .lexicalClass).0)
+            {
+                tag = .verb
+            }
+            switch tag {
+            case .noun?: return "NOUN"
+            case .verb?: return "VERB"
+            case .adjective?: return "ADJ"
+            case .adverb?: return "ADV"
+            case .determiner?: return "DT"
+            default: return nil
+            }
+        }
+    }
+
+    // MARK: - Endings (Misaki's stem_s / stem_ed / stem_ing)
+
+    /// A word the lexicon lacks, read as a known stem plus a regular ending.
+    /// Misaki's lexicon leaves out regular inflections (`characters`,
+    /// `deleted`, `reading`) because Misaki derives them by rule; without the
+    /// rule they went to the G2P model, which mangles many (`characters` →
+    /// "charr-acters", `rewards` → "ree-oo-urds"). The stem must be in the
+    /// lexicon (Misaki's `is_known`), never guessed.
+    func resolveInflection(_ word: String, tag: String?) -> String? {
+        if let stem = stemS(word), let ipa = known(stem, tag: tag) { return Self.suffixS(ipa, british: british) }
+        if let stem = stemEd(word), let ipa = known(stem, tag: tag) { return Self.suffixEd(ipa, british: british) }
+        if let stem = stemIng(word, tag: tag) { return Self.suffixIng(stem, british: british) }
+        return nil
+    }
+
+    /// The lexicon's pronunciation of a stem, nothing derived or guessed.
+    private func known(_ stem: String, tag: String?) -> String? {
+        guard !stem.isEmpty else { return nil }
+        if let custom = customLexicon[stem] { return custom }
+        return heteronym(stem, tag: tag) ?? wordToPhonemes[stem].flatMap { $0.isEmpty ? nil : $0.joined() }
+    }
+
+    private func isKnown(_ stem: String) -> Bool {
+        customLexicon[stem] != nil || wordToPhonemes[stem] != nil
+    }
+
+    private func stemS(_ word: String) -> String? {
+        guard word.count >= 3, word.hasSuffix("s") else { return nil }
+        if !word.hasSuffix("ss"), isKnown(String(word.dropLast())) { return String(word.dropLast()) }
+        if word.count > 4, word.hasSuffix("es"), !word.hasSuffix("ies"), isKnown(String(word.dropLast(2))) {
+            return String(word.dropLast(2))
+        }
+        if word.count > 4, word.hasSuffix("ies"), isKnown(String(word.dropLast(3)) + "y") {
+            return String(word.dropLast(3)) + "y"
+        }
+        return nil
+    }
+
+    private func stemEd(_ word: String) -> String? {
+        guard word.count >= 4, word.hasSuffix("d") else { return nil }
+        if !word.hasSuffix("dd"), isKnown(String(word.dropLast())) { return String(word.dropLast()) }
+        if word.count > 4, word.hasSuffix("ed"), !word.hasSuffix("eed"), isKnown(String(word.dropLast(2))) {
+            return String(word.dropLast(2))
+        }
+        return nil
+    }
+
+    /// The stem's phonemes (not its spelling): `-ing` needs no more.
+    private func stemIng(_ word: String, tag: String?) -> String? {
+        guard word.count >= 5, word.hasSuffix("ing") else { return nil }
+        let base = String(word.dropLast(3))
+        if word.count > 5, isKnown(base) { return known(base, tag: tag) }
+        if isKnown(base + "e") { return known(base + "e", tag: tag) }
+        if word.count > 5, word.range(of: "([bcdgklmnprstvxz])\\1ing$|cking$", options: .regularExpression) != nil,
+            isKnown(String(word.dropLast(4)))
+        {
+            return known(String(word.dropLast(4)), tag: tag)
+        }
+        return nil
+    }
+
+    /// Vowels (and ɹ) a US `t` flaps after (Misaki's `US_TAUS`).
+    private static let usTaus: Set<Character> = Set("AIOWYiuæɑəɛɪɹʊʌ")
+
+    /// Misaki's `_s`: the same sound as the possessive clitic.
+    static func suffixS(_ stem: String, british: Bool = false) -> String {
+        stem + clitic(after: stem, british: british)
+    }
+
+    /// Misaki's `_ed`.
+    static func suffixEd(_ stem: String, british: Bool = false) -> String {
+        guard let last = stem.last else { return stem }
+        if "pkfθʃsʧ".contains(last) { return stem + "t" }
+        if last == "d" { return stem + (british ? "ɪd" : "ᵻd") }
+        if last != "t" { return stem + "d" }
+        if british || stem.count < 2 { return stem + "ɪd" }
+        if usTaus.contains(stem[stem.index(stem.endIndex, offsetBy: -2)]) { return String(stem.dropLast()) + "ɾᵻd" }
+        return stem + "ᵻd"
+    }
+
+    /// Misaki's `_ing` (a British stem ending in ə or ː is left to the G2P).
+    static func suffixIng(_ stem: String, british: Bool = false) -> String? {
+        guard let last = stem.last else { return nil }
+        if british { return "əː".contains(last) ? nil : stem + "ɪŋ" }
+        if stem.count > 1, last == "t", usTaus.contains(stem[stem.index(stem.endIndex, offsetBy: -2)]) {
+            return String(stem.dropLast()) + "ɾɪŋ"
+        }
+        return stem + "ɪŋ"
     }
 
     // MARK: - Letter-name initialisms (issue #710)

@@ -1,0 +1,76 @@
+import Foundation
+import XCTest
+
+@testable import FluidAudio
+
+/// Misaki's `-s` / `-ed` / `-ing` rules on a known stem, and heteronyms read
+/// by their part of speech. The Misaki lexicon leaves regular inflections out
+/// (Misaki derives them) and keeps one reading per heteronym.
+final class KokoroAneEnglishEndingsTests: XCTestCase {
+
+    private static func tokens(_ s: String) -> [String] { s.map(String.init) }
+
+    private let phonemizer = KokoroAneEnglishPhonemizer(
+        wordToPhonemes: [
+            "character": tokens("kˈɛɹəktəɹ"), "reward": tokens("ɹəwˈɔɹd"), "establish": tokens("əstˈæblɪʃ"),
+            "ability": tokens("əbˈɪləɾi"), "delete": tokens("dəlˈit"), "start": tokens("stˈɑɹt"),
+            "read": tokens("ɹˈid"), "stop": tokens("stˈɑp"), "ask": tokens("ˈæsk"), "hand": tokens("hˈænd"),
+            "the": tokens("ði"), "it": tokens("ɪt"), "she": tokens("ʃi"), "music": tokens("mjˈuzɪk"),
+            "door": tokens("dˈɔɹ"), "well": tokens("wˈɛl"), "show": tokens("ʃˈO"), "please": tokens("plˈiz"),
+            "this": tokens("ðɪs"), "record": tokens("ɹˈɛkəɹd"), "records": tokens("ɹˈɛkəɹdz"),
+            "use": tokens("jˈuz"), "close": tokens("klˈOs"),
+        ],
+        allowedPunctuation: ["."])
+
+    private func say(_ text: String, misses: inout [String]) async throws -> String {
+        var missed: [String] = []
+        let out = try await phonemizer.phonemize(text) { word in
+            missed.append(word)
+            return ["?"]
+        }
+        misses += missed
+        return out
+    }
+
+    func testEndingsOnKnownStemsSkipTheModel() async throws {
+        var misses: [String] = []
+        let a = try await say("characters rewards", misses: &misses)
+        XCTAssertEqual(a, "kˈɛɹəktəɹz ɹəwˈɔɹdz")
+        let b = try await say("establishes abilities", misses: &misses)
+        XCTAssertEqual(b, "əstˈæblɪʃᵻz əbˈɪləɾiz")
+        let c = try await say("deleted started asked handed", misses: &misses)
+        XCTAssertEqual(c, "dəlˈiɾᵻd stˈɑɹɾᵻd ˈæskt hˈændᵻd")
+        let d = try await say("reading stopping deleting", misses: &misses)
+        XCTAssertEqual(d, "ɹˈidɪŋ stˈɑpɪŋ dəlˈiɾɪŋ")
+        XCTAssertEqual(misses, [])
+    }
+
+    func testUnknownStemStillGoesToTheModel() async throws {
+        var misses: [String] = []
+        _ = try await say("glorbs", misses: &misses)
+        XCTAssertEqual(misses, ["glorbs"])
+    }
+
+    func testHeteronymsByPartOfSpeech() async throws {
+        var misses: [String] = []
+        let noun = try await say("The records show it.", misses: &misses)
+        XCTAssertEqual(noun, "ði ɹˈɛkəɹdz ʃˈO ɪt.")
+        let verb = try await say("She records music.", misses: &misses)
+        XCTAssertEqual(verb, "ʃi ɹəkˈɔɹdz mjˈuzɪk.")
+        let please = try await say("Please record this.", misses: &misses)
+        XCTAssertEqual(please, "plˈiz ɹəkˈɔɹd ðɪs.")
+        let command = try await say("Close the door.", misses: &misses)
+        XCTAssertEqual(command, "klˈOz ði dˈɔɹ.")
+        let use = try await say("Use it well.", misses: &misses)
+        XCTAssertEqual(use, "jˈuz ɪt wˈɛl.")
+    }
+
+    func testMisakiEndingSounds() {
+        XCTAssertEqual(KokoroAneEnglishPhonemizer.suffixEd("ˈæsk"), "ˈæskt")
+        XCTAssertEqual(KokoroAneEnglishPhonemizer.suffixEd("hˈænd"), "hˈændᵻd")
+        XCTAssertEqual(KokoroAneEnglishPhonemizer.suffixEd("dəlˈit"), "dəlˈiɾᵻd")
+        XCTAssertEqual(KokoroAneEnglishPhonemizer.suffixEd("dəlˈit", british: true), "dəlˈitɪd")
+        XCTAssertEqual(KokoroAneEnglishPhonemizer.suffixIng("stˈɑɹt"), "stˈɑɹɾɪŋ")
+        XCTAssertEqual(KokoroAneEnglishPhonemizer.suffixS("bˈɔs"), "bˈɔsᵻz")
+    }
+}
