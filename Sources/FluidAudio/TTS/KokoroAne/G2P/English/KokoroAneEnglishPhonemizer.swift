@@ -188,6 +188,16 @@ struct KokoroAneEnglishPhonemizer: Sendable {
             return phonemes
         }
 
+        // régime, naïve, Zürich: the lexicon has no accents. Not when the
+        // last letter carries one (résumé, rosé, exposé): without it, it's
+        // another word.
+        let plain = Self.stripAccents(word)
+        if plain != word, !Self.endsAccented(word),
+            let said = try await resolveWord(plain, tag: tag, allowFallback: false, fallback: fallback)
+        {
+            return said
+        }
+
         // After a full lexicon miss, read strict ASCII all-caps tokens of a
         // small length range as letter-name initialisms (`FBI`, `ATP`)
         // instead of letting BART G2P sound them out as a word (issue #710).
@@ -368,6 +378,21 @@ struct KokoroAneEnglishPhonemizer: Sendable {
         if voicelessNonSibilants.contains(last) { return "s" }
         if sibilants.contains(last) { return british ? "ɪz" : "ᵻz" }
         return "z"
+    }
+
+    // MARK: - Accents
+
+    static func stripAccents(_ word: String) -> String {
+        String(String.UnicodeScalarView(word.decomposedStringWithCanonicalMapping.unicodeScalars.filter {
+            !$0.properties.isDiacritic || $0.properties.generalCategory != .nonspacingMark
+        })).precomposedStringWithCanonicalMapping
+    }
+
+    /// The last letter (before a plural `s`) carries an accent: `résumé`.
+    static func endsAccented(_ word: String) -> Bool {
+        var scalars = Array(word.decomposedStringWithCanonicalMapping.unicodeScalars)
+        if scalars.last == "s" { scalars.removeLast() }
+        return scalars.last.map { $0.properties.generalCategory == .nonspacingMark } ?? false
     }
 
     // MARK: - Heteronyms

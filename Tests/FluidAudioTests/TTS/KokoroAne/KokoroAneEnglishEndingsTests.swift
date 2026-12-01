@@ -21,6 +21,7 @@ final class KokoroAneEnglishEndingsTests: XCTestCase {
             "use": tokens("jˈuz"), "close": tokens("klˈOs"), "i": tokens("ˈI"), "have": tokens("hæv"),
             "book": tokens("bˈʊk"), "yesterday": tokens("jˈɛstəɹdˌA"), "every": tokens("ˈɛvəɹi"), "day": tokens("dˈA"),
             "note": tokens("nˈOt"), "did": tokens("dˈɪd"), "you": tokens("ju"), "used": tokens("jˈuzd"),
+            "regime": tokens("ɹAʒˈim"), "resume": tokens("ɹəzˈum"), "zurich": tokens("zˈuɹɪk"),
             "is": tokens("ɪz"), "to": tokens("tu"), "cut": tokens("kˈʌt"), "we": tokens("wi"),
         ],
         allowedPunctuation: ["."])
@@ -86,6 +87,17 @@ final class KokoroAneEnglishEndingsTests: XCTestCase {
             XCTAssertEqual(said, expected, text)
         }
         XCTAssertEqual(misses, [])
+    }
+
+    func testAccentsAreDroppedUnlessOnTheLastLetter() async throws {
+        var misses: [String] = []
+        let regime = try await say("régime Zürich", misses: &misses)
+        XCTAssertEqual(regime, "ɹAʒˈim zˈuɹɪk")
+        XCTAssertEqual(misses, [])
+        _ = try await say("résumé", misses: &misses)
+        XCTAssertEqual(misses, ["résumé"])  // not "resume" the verb
+        XCTAssertEqual(KokoroAneEnglishPhonemizer.stripAccents("naïve"), "naive")
+        XCTAssertTrue(KokoroAneEnglishPhonemizer.endsAccented("rosés"))
     }
 
     func testMisakiEndingSounds() {
