@@ -100,9 +100,12 @@ struct KokoroAneEnglishPhonemizer: Sendable {
 
         var parts: [String] = []
         var tagger = PartOfSpeech(text: prepared)
+        let tokens = Self.splitWords(prepared).filter { !$0.isEmpty }
+        let words = tokens.filter { !($0.count == 1 && !($0.first!.isLetter || $0.first!.isNumber)) }
+            .map { $0.lowercased() }
+        var wordIndex = 0
 
-        for token in Self.splitWords(prepared) {
-            if token.isEmpty { continue }
+        for token in tokens {
             let range = tagger.advance(to: token)
 
             // Punctuation token (single non-word char from the splitter).
@@ -121,7 +124,11 @@ struct KokoroAneEnglishPhonemizer: Sendable {
 
             // A heteronym (or the stem of an inflected one) needs the word's
             // part of speech; tag the sentence only then.
-            let tag = british ? nil : (needsTag(token) ? range.flatMap { tagger.tag(at: $0) } : nil)
+            let index = wordIndex
+            wordIndex += 1
+            let tag =
+                british || !needsTag(token)
+                ? nil : (Self.tense(words, index) ?? range.flatMap { tagger.tag(at: $0) })
             if let ipa = try await resolveWord(token, tag: tag, fallback: fallback) {
                 parts.append(ipa)
             }
@@ -376,6 +383,55 @@ struct KokoroAneEnglishPhonemizer: Sendable {
         if word != lowered, caseSensitiveWordToPhonemes[word] != nil { return nil }
         if let tag, let form = forms[tag] ?? forms[Self.parentTag(tag)] { return form }
         return forms["DEFAULT"]
+    }
+
+    private static let presentBefore: Set<String> = [
+        "to", "will", "would", "can", "could", "shall", "should", "may", "might", "must", "do", "does", "did",
+        "don't", "doesn't", "didn't", "won't", "can't", "couldn't", "shouldn't", "wouldn't", "please", "let's",
+    ]
+    private static let perfectBefore: Set<String> = [
+        "have", "has", "had", "having", "'ve", "get", "gets", "got", "gotten", "getting", "well", "widely",
+    ]
+    private static let be: Set<String> = ["is", "are", "was", "were", "be", "been", "being", "am", "'re"]
+    private static let subjects: Set<String> = ["i", "you", "we", "they", "he", "she", "it"]
+    private static let pastTime: Set<String> = [
+        "yesterday", "ago", "last", "earlier", "already", "previously", "recently",
+    ]
+
+    /// The heteronyms with a past-tense reading (Misaki's VBD/VBN: `read`,
+    /// `reread`, `used`, `wound`), from the words around them, which a
+    /// part-of-speech tagger doesn't give: "VBD", or nil for no clue.
+    /// `words` are the sentence's words, lower-cased. The same rules as the
+    /// web app's `tense`.
+    static func tense(_ words: [String], _ index: Int) -> String? {
+        guard words.indices.contains(index) else { return nil }
+        let word = words[index]
+        let before = index > 0 ? words[index - 1] : nil
+        let after = index + 1 < words.count ? words[index + 1] : nil
+        switch word {
+        case "read", "reread":
+            // "to read", "will read", "did read", "Read the note": the present.
+            guard let before, !presentBefore.contains(before) else { return nil }
+            // "have read", "was read", "well read", and "he read" (else "reads").
+            if perfectBefore.contains(before) || be.contains(before) || ["he", "she", "it"].contains(before) {
+                return "VBD"
+            }
+            // "I read it yesterday".
+            return words.contains(where: pastTime.contains) ? "VBD" : nil
+        case "used":
+            // "used to" (accustomed, or did once) is "yoost"; "is used to cut" isn't.
+            guard after == "to" else { return nil }
+            if let before, be.contains(before), before != "am", before != "'re" { return nil }
+            return "VBD"
+        case "wound":
+            // "she wound the clock", "wound up"; else the injury.
+            let winds =
+                before.map { subjects.contains($0) || perfectBefore.contains($0) } ?? false
+                || ["up", "down", "around", "round", "back"].contains(after ?? "")
+            return winds ? "VBD" : nil
+        default:
+            return nil
+        }
     }
 
     /// Misaki's `get_parent_tag`, for the tags ``PartOfSpeech`` gives.

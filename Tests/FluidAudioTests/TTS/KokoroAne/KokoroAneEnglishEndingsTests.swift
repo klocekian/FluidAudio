@@ -18,7 +18,10 @@ final class KokoroAneEnglishEndingsTests: XCTestCase {
             "the": tokens("ði"), "it": tokens("ɪt"), "she": tokens("ʃi"), "music": tokens("mjˈuzɪk"),
             "door": tokens("dˈɔɹ"), "well": tokens("wˈɛl"), "show": tokens("ʃˈO"), "please": tokens("plˈiz"),
             "this": tokens("ðɪs"), "record": tokens("ɹˈɛkəɹd"), "records": tokens("ɹˈɛkəɹdz"),
-            "use": tokens("jˈuz"), "close": tokens("klˈOs"),
+            "use": tokens("jˈuz"), "close": tokens("klˈOs"), "i": tokens("ˈI"), "have": tokens("hæv"),
+            "book": tokens("bˈʊk"), "yesterday": tokens("jˈɛstəɹdˌA"), "every": tokens("ˈɛvəɹi"), "day": tokens("dˈA"),
+            "note": tokens("nˈOt"), "did": tokens("dˈɪd"), "you": tokens("ju"), "used": tokens("jˈuzd"),
+            "is": tokens("ɪz"), "to": tokens("tu"), "cut": tokens("kˈʌt"), "we": tokens("wi"),
         ],
         allowedPunctuation: ["."])
 
@@ -63,6 +66,26 @@ final class KokoroAneEnglishEndingsTests: XCTestCase {
         XCTAssertEqual(command, "klˈOz ði dˈɔɹ.")
         let use = try await say("Use it well.", misses: &misses)
         XCTAssertEqual(use, "jˈuz ɪt wˈɛl.")
+    }
+
+    func testPastTenseFromTheWordsAround() async throws {
+        var misses: [String] = []
+        let cases: [(String, String)] = [
+            ("I have read it.", "ˈI hæv ɹˈɛd ɪt."),
+            ("She read the book.", "ʃi ɹˈɛd ði bˈʊk."),
+            ("I read it yesterday.", "ˈI ɹˈɛd ɪt jˈɛstəɹdˌA."),
+            ("I read every day.", "ˈI ɹˈid ˈɛvəɹi dˈA."),
+            ("Read the note.", "ɹˈid ði nˈOt."),
+            ("Did you read it.", "dˈɪd ju ɹˈid ɪt."),
+            ("I used to read.", "ˈI jˈust tu ɹˈid."),
+            ("It is used to cut.", "ɪt ɪz jˈuzd tu kˈʌt."),
+            ("We used it.", "wi jˈuzd ɪt."),
+        ]
+        for (text, expected) in cases {
+            let said = try await say(text, misses: &misses)
+            XCTAssertEqual(said, expected, text)
+        }
+        XCTAssertEqual(misses, [])
     }
 
     func testMisakiEndingSounds() {
