@@ -89,6 +89,26 @@ final class KokoroAneEnglishEndingsTests: XCTestCase {
         XCTAssertEqual(misses, [])
     }
 
+    func testReadStaysPresentWhereThePastOnlyLooksLikely() async throws {
+        func tense(_ s: String) -> String? {
+            let words = s.split(separator: " ").map(String.init)
+            return KokoroAneEnglishPhonemizer.tense(words, words.firstIndex(of: "read")!)
+        }
+        XCTAssertNil(tense("i'll read the last chapter tonight"))
+        XCTAssertNil(tense("we'll read it later"))
+        XCTAssertNil(tense("make it read better"))
+        XCTAssertNil(tense("let it read aloud"))
+        XCTAssertNil(tense("i read the last page every night"))
+        XCTAssertEqual(tense("i read it last night"), "VBD")
+        XCTAssertEqual(tense("have it read to you"), "VBD")
+        // A past-time word counts in the read's own clause or an earlier one.
+        var misses: [String] = []
+        let later = try await say("When you read this, it is already late.", misses: &misses)
+        XCTAssertTrue(later.contains("ɹˈid"), later)
+        let earlier = try await say("Yesterday, I read the note.", misses: &misses)
+        XCTAssertTrue(earlier.contains("ɹˈɛd"), earlier)
+    }
+
     func testAccentsAreDroppedUnlessOnTheLastLetter() async throws {
         var misses: [String] = []
         let regime = try await say("régime Zürich", misses: &misses)

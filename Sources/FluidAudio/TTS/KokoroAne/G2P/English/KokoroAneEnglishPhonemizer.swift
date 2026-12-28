@@ -101,8 +101,17 @@ struct KokoroAneEnglishPhonemizer: Sendable {
         var parts: [String] = []
         var tagger = PartOfSpeech(text: prepared)
         let tokens = Self.splitWords(prepared).filter { !$0.isEmpty }
-        let words = tokens.filter { !($0.count == 1 && !($0.first!.isLetter || $0.first!.isNumber)) }
-            .map { $0.lowercased() }
+        var words: [String] = []
+        var clauses: [Int] = []
+        var clause = 0
+        for token in tokens {
+            if token.count == 1, let ch = token.first, !ch.isLetter, !ch.isNumber {
+                if Self.clauseBreaks.contains(ch) { clause += 1 }
+            } else {
+                words.append(token.lowercased())
+                clauses.append(clause)
+            }
+        }
         var wordIndex = 0
 
         for token in tokens {
@@ -128,7 +137,7 @@ struct KokoroAneEnglishPhonemizer: Sendable {
             wordIndex += 1
             let tag =
                 british || !needsTag(token)
-                ? nil : (Self.tense(words, index) ?? range.flatMap { tagger.tag(at: $0) })
+                ? nil : (Self.tense(words, index, clauses: clauses) ?? range.flatMap { tagger.tag(at: $0) })
             if let ipa = try await resolveWord(token, tag: tag, fallback: fallback) {
                 parts.append(ipa)
             }
@@ -383,9 +392,12 @@ struct KokoroAneEnglishPhonemizer: Sendable {
     // MARK: - Accents
 
     static func stripAccents(_ word: String) -> String {
-        String(String.UnicodeScalarView(word.decomposedStringWithCanonicalMapping.unicodeScalars.filter {
-            !$0.properties.isDiacritic || $0.properties.generalCategory != .nonspacingMark
-        })).precomposedStringWithCanonicalMapping
+        String(
+            String.UnicodeScalarView(
+                word.decomposedStringWithCanonicalMapping.unicodeScalars.filter {
+                    !$0.properties.isDiacritic || $0.properties.generalCategory != .nonspacingMark
+                })
+        ).precomposedStringWithCanonicalMapping
     }
 
     /// The last letter (before a plural `s`) carries an accent: `résumé`.
@@ -420,29 +432,50 @@ struct KokoroAneEnglishPhonemizer: Sendable {
     private static let be: Set<String> = ["is", "are", "was", "were", "be", "been", "being", "am", "'re"]
     private static let subjects: Set<String> = ["i", "you", "we", "they", "he", "she", "it"]
     private static let pastTime: Set<String> = [
-        "yesterday", "ago", "last", "earlier", "already", "previously", "recently",
+        "yesterday", "ago", "earlier", "already", "previously", "recently",
     ]
+    /// "last" is a past-time word only before one of these ("last week", not "the last page").
+    private static let timeAfterLast: Set<String> = [
+        "night", "week", "weekend", "month", "year", "time", "summer", "winter", "spring", "fall", "autumn",
+        "morning", "evening", "monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday",
+    ]
+    /// "make it read", "let it read": the present, not "he read".
+    private static let causative: Set<String> = [
+        "make", "makes", "made", "making", "let", "lets", "letting", "help", "helps", "helped", "helping",
+    ]
+    /// Punctuation that ends a clause, for ``tense``'s past-time words.
+    static let clauseBreaks: Set<Character> = [",", ";", ":", "(", ")", "—", "–"]
 
     /// The heteronyms with a past-tense reading (Misaki's VBD/VBN: `read`,
     /// `reread`, `used`, `wound`), from the words around them, which a
     /// part-of-speech tagger doesn't give: "VBD", or nil for no clue.
-    /// `words` are the sentence's words, lower-cased. The same rules as the
-    /// web app's `tense`.
-    static func tense(_ words: [String], _ index: Int) -> String? {
+    /// `words` are the sentence's words, lower-cased; `clauses` numbers each
+    /// word's clause (nil: one clause). The same rules as the web app's `tense`.
+    static func tense(_ words: [String], _ index: Int, clauses: [Int]? = nil) -> String? {
         guard words.indices.contains(index) else { return nil }
         let word = words[index]
         let before = index > 0 ? words[index - 1] : nil
         let after = index + 1 < words.count ? words[index + 1] : nil
         switch word {
         case "read", "reread":
-            // "to read", "will read", "did read", "Read the note": the present.
-            guard let before, !presentBefore.contains(before) else { return nil }
-            // "have read", "was read", "well read", and "he read" (else "reads").
-            if perfectBefore.contains(before) || be.contains(before) || ["he", "she", "it"].contains(before) {
-                return "VBD"
+            // "to read", "will read", "I'll read", "did read", "Read the note": the present.
+            guard let before, !presentBefore.contains(before), !before.hasSuffix("'ll") else { return nil }
+            // "have read", "was read", "well read".
+            if perfectBefore.contains(before) || be.contains(before) { return "VBD" }
+            // "he read" (else "reads"), but "make it read better".
+            if ["he", "she", "it"].contains(before) {
+                return index >= 2 && causative.contains(words[index - 2]) ? nil : "VBD"
             }
-            // "I read it yesterday".
-            return words.contains(where: pastTime.contains) ? "VBD" : nil
+            // "I read it yesterday", "Last week, I read it": a past-time word in
+            // this clause or an earlier one ("When you read this, it's already
+            // late" isn't).
+            let clause = clauses?[index] ?? 0
+            let past = words.indices.contains { i in
+                (clauses?[i] ?? 0) <= clause
+                    && (pastTime.contains(words[i])
+                        || (words[i] == "last" && i + 1 < words.count && timeAfterLast.contains(words[i + 1])))
+            }
+            return past ? "VBD" : nil
         case "used":
             // "used to" (accustomed, or did once) is "yoost"; "is used to cut" isn't.
             guard after == "to" else { return nil }
