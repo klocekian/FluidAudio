@@ -27,7 +27,9 @@ import NaturalLanguage
 ///   10. Misaki's `-s` / `-ed` / `-ing` rules on a known stem
 ///       (`characters` → `character` + /z/, `deleted` → `delete` + /ᵻd/);
 ///       the lexicon leaves regular inflections out because Misaki derives them
-///   11. BART G2P CoreML fallback for OOV words (injected by the caller)
+///   11. German spelling rules for a name that looks German (`Wagner`,
+///       `Gelsenkirchen`, `Jürgen`; ``KokoroAneEnglishGerman``)
+///   12. BART G2P CoreML fallback for OOV words (injected by the caller)
 ///
 /// Heteronyms (`record` the noun vs the verb) are read by their part of
 /// speech in the sentence, from Apple's NaturalLanguage tagger
@@ -245,13 +247,19 @@ struct KokoroAneEnglishPhonemizer: Sendable {
         // `Lexicon.stem_s`. Glued entries that *do* exist won the lexicon
         // lookups above, so this only fires on genuine misses.
         if let possessive = try await resolvePossessive(
-            word, lowered: lowered, tag: tag, fallback: fallback)
+            word, lowered: lowered, tag: tag, allowFallback: allowFallback, fallback: fallback)
         {
             return possessive
         }
 
         if let inflected = resolveInflection(lowered, tag: tag) {
             return inflected
+        }
+
+        // Wagner, Gelsenkirchen, Jürgen: read by German spelling, not English.
+        // Not for the accent-stripped retry above ("Gottingen" is not the word).
+        if allowFallback, KokoroAneEnglishGerman.looksGerman(word) {
+            return KokoroAneEnglishGerman.germanPhonemes(word)
         }
 
         guard allowFallback, !normalized.isEmpty else { return nil }
@@ -349,10 +357,13 @@ struct KokoroAneEnglishPhonemizer: Sendable {
     ///     ``normalizeApostrophes``). Original case is preserved so the stem
     ///     can still reach case-sensitive entries (`NASA's`, `iPhone's`).
     ///   - lowered: `word.lowercased()`, so `TODAY'S` matches too.
+    ///   - allowFallback: an unknown stem that looks German (`Merkel's`) is
+    ///     read by German spelling, only when the G2P fallback is allowed.
     private func resolvePossessive(
         _ word: String,
         lowered: String,
         tag: String? = nil,
+        allowFallback: Bool = true,
         fallback: (String) async throws -> [String]?
     ) async throws -> String? {
         // `len(word) < 3` in Misaki: a bare `'s` (and anything shorter than
@@ -361,8 +372,11 @@ struct KokoroAneEnglishPhonemizer: Sendable {
         let stem = String(word.dropLast(2))
         guard !stem.isEmpty, !stem.hasSuffix("'") else { return nil }
 
+        // today's, NASA's, Merkel's: a known (or German) stem plus the clitic.
         guard
-            let stemIPA = try await resolveWord(stem, tag: tag, allowFallback: false, fallback: fallback),
+            let stemIPA = try await resolveWord(stem, tag: tag, allowFallback: false, fallback: fallback)
+                ?? (allowFallback && KokoroAneEnglishGerman.looksGerman(stem)
+                    ? KokoroAneEnglishGerman.germanPhonemes(stem) : nil),
             !stemIPA.isEmpty
         else {
             return nil
